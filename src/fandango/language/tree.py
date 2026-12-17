@@ -594,6 +594,7 @@ class DerivationTree:
             read_only=self.read_only,
             origin_repetitions=list(self.origin_repetitions),
         )
+        copied._logical_size = self._logical_size
         memo[id(self)] = copied
 
         # Deepcopy the children.
