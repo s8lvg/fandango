@@ -158,6 +158,7 @@ class DerivationTree:
         self.origin_repetitions: list[tuple[str, int, int]] = origin_repetitions
         self.read_only = read_only
         self._size: Optional[int] = None
+        self._logical_size: int = 1
         self._subtree_index: Optional[dict[NonTerminal, list["DerivationTree"]]] = None
         self._origin_index: Optional[dict[str, list["DerivationTree"]]] = None
         self._value_cache: Optional[TreeValue] = None
@@ -191,7 +192,7 @@ class DerivationTree:
                 if child._size is None:
                     pending.append(child)
         for node in reversed(unsized):
-            total = 1
+            total = node._logical_size
             for child in node._children:
                 assert child._size is not None
                 total += child._size
@@ -602,7 +603,7 @@ class DerivationTree:
                 node = todo.pop()
                 for child in node._children:
                     if id(child) not in memo:
-                        memo[id(child)] = DerivationTree(
+                        c_copy = DerivationTree(
                             child.symbol,
                             [],
                             sender=child.sender,
@@ -611,6 +612,8 @@ class DerivationTree:
                             read_only=child.read_only,
                             origin_repetitions=list(child.origin_repetitions),
                         )
+                        c_copy._logical_size = child._logical_size
+                        memo[id(child)] = c_copy
                         todo.append(child)
                         copied_nodes.append(child)
             for node in copied_nodes:
