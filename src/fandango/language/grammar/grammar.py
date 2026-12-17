@@ -40,6 +40,7 @@ class Grammar(NodeVisitor[list[Node], list[Node]]):
     ):
         self._grammar_settings = grammar_settings
         self.rules: dict[NonTerminal, Node] = rules or {}
+        self._constrained_symbols: set[NonTerminal] = set()
         self.generators: dict[NonTerminal, LiteralGenerator] = {}
         self.fuzzing_mode = fuzzing_mode
         self._local_variables = local_variables or {}
@@ -375,6 +376,9 @@ class Grammar(NodeVisitor[list[Node], list[Node]]):
             node_set.add(node)
             node_set.update(node.descendents(self, filter_controlflow=False))
         return node_set
+
+    def set_constrained_symbols(self, symbols: set[NonTerminal]) -> None:
+        self._constrained_symbols = symbols
 
     def __contains__(self, item: str | NonTerminal) -> bool:
         if not isinstance(item, NonTerminal):
