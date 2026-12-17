@@ -48,6 +48,17 @@ class NonTerminalNode(Node):
             leaf._logical_size = byte_cost
             parent.add_child(leaf)
             return
+        if (
+            not in_message
+            and not self.settings.get("non_terminal_use_other_rule")
+            and (fast_sampler := grammar._fast_samplers.get(self.symbol)) is not None
+        ):
+            sampled = fast_sampler()
+            if sampled is not None:
+                sampled.sender = self.sender
+                sampled.recipient = self.recipient
+                parent.add_child(sampled)
+                return
         if self.symbol not in grammar:
             raise FandangoValueError(f"Symbol {self.symbol} not found in grammar")
 

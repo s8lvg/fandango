@@ -41,6 +41,7 @@ class Grammar(NodeVisitor[list[Node], list[Node]]):
         self._grammar_settings = grammar_settings
         self.rules: dict[NonTerminal, Node] = rules or {}
         self._constrained_symbols: set[NonTerminal] = set()
+        self._fast_samplers: dict[NonTerminal, Any] = {}
         self._byte_coalesce_cost_cache: Optional[int] = None
         self._byte_coalesce_checked: bool = False
         self.generators: dict[NonTerminal, LiteralGenerator] = {}
@@ -449,6 +450,11 @@ class Grammar(NodeVisitor[list[Node], list[Node]]):
     def set_constrained_symbols(self, symbols: set[NonTerminal]) -> None:
         self._constrained_symbols = symbols
         self._byte_coalesce_checked = False
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_fast_samplers"] = {}
+        return state
 
     def get_byte_coalesce_cost(self) -> Optional[int]:
         if self._byte_coalesce_checked:

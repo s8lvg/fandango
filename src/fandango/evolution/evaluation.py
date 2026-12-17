@@ -134,6 +134,10 @@ class Evaluator:
         for c in self._repetition_bounds_constraints:
             constrained.update(self._collect_referenced_symbols(c))
         self._grammar.set_constrained_symbols(constrained)
+        from fandango.constraints.preoptimizer import build_fast_samplers
+        self._grammar._fast_samplers = build_fast_samplers(
+            self._grammar, self._hard_constraints
+        )
 
     @property
     def stop_criterion_met(self) -> bool:
