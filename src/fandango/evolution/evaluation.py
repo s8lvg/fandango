@@ -121,6 +121,12 @@ class Evaluator:
         return None
 
     def _build_hard_constraint_index(self) -> None:
+        from fandango.constraints.preoptimizer import (
+            build_fast_samplers,
+            build_unobserved_subtree_samplers,
+            topological_sort_constraints,
+        )
+        self._hard_constraints = topological_sort_constraints(self._hard_constraints)
         self._anchor_map = {}
         self._always_eval_hard = []
         constrained: set[NonTerminal] = set()
@@ -133,11 +139,15 @@ class Evaluator:
                 self._always_eval_hard.append(c)
         for c in self._repetition_bounds_constraints:
             constrained.update(self._collect_referenced_symbols(c))
+        for c in self._soft_constraints:
+            constrained.update(self._collect_referenced_symbols(c))
         self._grammar.set_constrained_symbols(constrained)
-        from fandango.constraints.preoptimizer import build_fast_samplers
-        self._grammar._fast_samplers = build_fast_samplers(
-            self._grammar, self._hard_constraints
+        samplers = build_fast_samplers(self._grammar, self._hard_constraints)
+        sub_samplers = build_unobserved_subtree_samplers(
+            self._grammar, constrained | set(samplers.keys())
         )
+        samplers.update(sub_samplers)
+        self._grammar._fast_samplers = samplers
 
     @property
     def stop_criterion_met(self) -> bool:

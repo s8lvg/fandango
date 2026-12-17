@@ -3,6 +3,9 @@ from __future__ import annotations
 import ast
 import math
 import random
+import re
+import types
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -11,12 +14,14 @@ from fandango.constraints.comparison import ComparisonConstraint
 from fandango.constraints.conjunction import ConjunctionConstraint
 from fandango.constraints.constraint import Constraint
 from fandango.constraints.expression import ExpressionConstraint
+from fandango.constraints.failing_tree import Comparison
 from fandango.language.grammar.grammar import Grammar
 from fandango.language.grammar.nodes.node import Node, NodeType
 from fandango.language.search import AnnotatedSearch, NonTerminalSearch, StarSearch
 from fandango.language.symbols.non_terminal import NonTerminal
 from fandango.language.symbols.terminal import Terminal
 from fandango.language.tree import DerivationTree
+from fandango.language.tree_value import TreeValueType
 
 
 @dataclass(frozen=True)
@@ -426,3 +431,375 @@ def build_fast_samplers(
             samplers[nt] = _make_parsed_tree
 
     return samplers
+
+
+_NT_STR_RE = re.compile(r"<[A-Za-z0-9_.:-]+>")
+
+
+def _extract_helper_nt_names(obj: Any, seen: set[int], out: set[str]) -> None:
+    oid = id(obj)
+    if oid in seen:
+        return
+    seen.add(oid)
+    if isinstance(obj, str):
+        for m in _NT_STR_RE.findall(obj):
+            out.add(m)
+    elif isinstance(obj, types.CodeType):
+        for c in obj.co_consts:
+            _extract_helper_nt_names(c, seen, out)
+    elif isinstance(obj, types.FunctionType):
+        _extract_helper_nt_names(obj.__code__, seen, out)
+    elif isinstance(obj, (tuple, list, set, frozenset)):
+        for item in obj:
+            _extract_helper_nt_names(item, seen, out)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _extract_helper_nt_names(k, seen, out)
+            _extract_helper_nt_names(v, seen, out)
+
+
+def build_unobserved_subtree_samplers(
+    grammar: Grammar,
+    pinned_symbols: set[NonTerminal],
+) -> dict[NonTerminal, Callable[[], Optional[DerivationTree]]]:
+    """
+    Compile maximal unobserved, non-recursive subtrees into flat Python samplers
+    (constant folding + <byte> run fusion + regex/concatenation/alt collapse).
+    Never mutates grammar.rules and skips any symbol referenced by constraints,
+    generators, or Python helper code.
+    """
+    pinned: set[NonTerminal] = (
+        set(pinned_symbols)
+        | set(grammar.generators.keys())
+        | {NonTerminal("<start>")}
+    )
+    # Pin any <nt> name referenced as a string literal in Python helpers (tree walkers)
+    seen_objs: set[int] = set()
+    helper_names: set[str] = set()
+    for ns in (
+        getattr(grammar, "_local_variables", None),
+        getattr(grammar, "_global_variables", None),
+    ):
+        if isinstance(ns, dict):
+            for k, v in ns.items():
+                if k != "__builtins__" and isinstance(
+                    v, (types.FunctionType, types.CodeType, str, tuple, list, dict, set)
+                ):
+                    _extract_helper_nt_names(v, seen_objs, helper_names)
+    for name in helper_names:
+        nt = NonTerminal(name)
+        if nt in grammar.rules:
+            pinned.add(nt)
+
+    byte_cost = grammar.get_byte_coalesce_cost()
+    byte_nt = NonTerminal("<byte>")
+
+    # Build call graph & check local compatibility
+    children_of: dict[NonTerminal, list[NonTerminal]] = {}
+    parents_of: dict[NonTerminal, set[NonTerminal]] = {}
+    blocked: set[NonTerminal] = set(pinned)
+    local_vtypes: dict[NonTerminal, set[TreeValueType]] = {}
+
+    for nt, rule in grammar.rules.items():
+        kids: list[NonTerminal] = []
+        vts: set[TreeValueType] = set()
+        ok = nt not in blocked
+        stack: list[Node] = [rule]
+        while stack:
+            nd = stack.pop()
+            nt_t = nd.node_type
+            if nt_t == NodeType.NON_TERMINAL:
+                sym = nd.symbol
+                kids.append(sym)
+                if sym not in grammar.rules or getattr(nd, "sender", None) is not None or getattr(nd, "recipient", None) is not None:
+                    ok = False
+                elif sym == byte_nt:
+                    if byte_cost is None:
+                        ok = False
+                    else:
+                        vts.add(TreeValueType.BYTES)
+            elif nt_t == NodeType.TERMINAL:
+                tv = nd.symbol.value()
+                if tv.is_type(TreeValueType.BYTES):
+                    vts.add(TreeValueType.BYTES)
+                elif tv.is_type(TreeValueType.STRING):
+                    vts.add(TreeValueType.STRING)
+                else:
+                    ok = False
+            elif nt_t == NodeType.REPETITION:
+                if getattr(nd, "bounds_constraint", None) is not None:
+                    ok = False
+                elif nd.internal_max is None and not (
+                    nd.node.node_type == NodeType.NON_TERMINAL
+                    and nd.node.symbol == byte_nt
+                    and byte_cost is not None
+                ):
+                    ok = False
+                stack.append(nd.node)
+            elif nt_t in (NodeType.CONCATENATION, NodeType.ALTERNATIVE):
+                stack.extend(nd.children())
+            else:
+                ok = False
+        children_of[nt] = kids
+        for k in kids:
+            parents_of.setdefault(k, set()).add(nt)
+        if not ok:
+            blocked.add(nt)
+        else:
+            local_vtypes[nt] = vts
+
+    # Detect cycles (block any rule that can reach a cycle so max_nodes is respected)
+    state: dict[NonTerminal, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    for nt in grammar.rules:
+        if state.get(nt, 0) != 0:
+            continue
+        dfs: list[tuple[NonTerminal, int]] = [(nt, 0)]
+        state[nt] = 1
+        while dfs:
+            cur, idx = dfs[-1]
+            kids = children_of.get(cur, ())
+            if idx < len(kids):
+                dfs[-1] = (cur, idx + 1)
+                nxt = kids[idx]
+                if nxt == byte_nt and byte_cost is not None:
+                    continue
+                st = state.get(nxt, 0)
+                if st == 1:
+                    blocked.add(cur)
+                    blocked.add(nxt)
+                elif st == 0 and nxt in grammar.rules:
+                    state[nxt] = 1
+                    dfs.append((nxt, 0))
+            else:
+                state[cur] = 2
+                dfs.pop()
+
+    # Propagate blocked upward along reverse call edges
+    q = deque(blocked)
+    while q:
+        cur = q.popleft()
+        for p in parents_of.get(cur, ()):
+            if p not in blocked:
+                blocked.add(p)
+                q.append(p)
+
+    eligible = set(grammar.rules.keys()) - blocked
+    if byte_nt in eligible:
+        eligible.discard(byte_nt)
+    if not eligible:
+        return {}
+
+    # Propagate value types & filter mixed STR/BYTES subtrees
+    vtypes: dict[NonTerminal, set[TreeValueType]] = {
+        nt: set(local_vtypes.get(nt, set())) for nt in eligible
+    }
+    changed = True
+    while changed:
+        changed = False
+        for nt in eligible:
+            before = len(vtypes[nt])
+            for k in children_of.get(nt, ()):
+                if k in vtypes:
+                    vtypes[nt].update(vtypes[k])
+            if len(vtypes[nt]) != before:
+                changed = True
+    mixed = {nt for nt in eligible if len(vtypes[nt]) != 1}
+    if mixed:
+        q = deque(mixed)
+        while q:
+            cur = q.popleft()
+            if cur in eligible:
+                eligible.remove(cur)
+                blocked.add(cur)
+                for p in parents_of.get(cur, ()):
+                    if p in eligible:
+                        q.append(p)
+    if not eligible:
+        return {}
+
+    # Compile each eligible rule into a flat (fn, is_const, const_val, logical_size)
+    compiled: dict[NonTerminal, tuple[Callable[[], Any], bool, Any, int]] = {}
+
+    def compile_node(nd: Node, is_bytes: bool) -> tuple[Callable[[], Any], bool, Any, int]:
+        nt_t = nd.node_type
+        joiner: Any = b"".join if is_bytes else "".join
+        empty: Any = b"" if is_bytes else ""
+        if nt_t == NodeType.TERMINAL:
+            if not nd.symbol.is_regex:
+                v = nd.symbol.value()
+                val: Any = bytes(v) if is_bytes else str(v)
+                return (lambda _v=val: _v), True, val, 1
+            sampler = nd._get_regex_sampler()
+            return sampler, False, None, 1
+        if nt_t == NodeType.NON_TERMINAL:
+            sym = nd.symbol
+            if sym == byte_nt and byte_cost is not None:
+                return (lambda _rb=random.randbytes: _rb(1)), False, None, byte_cost
+            return compile_nt(sym)
+        if nt_t == NodeType.CONCATENATION:
+            kids = nd.children()
+            parts: list[Callable[[], Any]] = []
+            const_buf: list[Any] = []
+            byte_run = 0
+            total_sz = 0
+            all_const = True
+
+            def flush_const() -> None:
+                if const_buf:
+                    cval = joiner(const_buf)
+                    parts.append(lambda _v=cval: _v)
+                    const_buf.clear()
+
+            def flush_bytes() -> None:
+                nonlocal byte_run
+                if byte_run > 0:
+                    n = byte_run
+                    parts.append(lambda _n=n, _rb=random.randbytes: _rb(_n))
+                    byte_run = 0
+
+            for ch in kids:
+                if is_bytes and ch.node_type == NodeType.NON_TERMINAL and ch.symbol == byte_nt and byte_cost is not None:
+                    flush_const()
+                    byte_run += 1
+                    total_sz += byte_cost
+                    all_const = False
+                    continue
+                flush_bytes()
+                fn, ic, cv, sz = compile_node(ch, is_bytes)
+                total_sz += sz
+                if ic:
+                    const_buf.append(cv)
+                else:
+                    flush_const()
+                    parts.append(fn)
+                    all_const = False
+            flush_bytes()
+            if all_const:
+                cval = joiner(const_buf)
+                return (lambda _v=cval: _v), True, cval, max(1, total_sz)
+            flush_const()
+            if len(parts) == 1:
+                return parts[0], False, None, max(1, total_sz)
+            pts = tuple(parts)
+            return (lambda _ps=pts, _j=joiner: _j(f() for f in _ps)), False, None, max(1, total_sz)
+        if nt_t == NodeType.ALTERNATIVE:
+            brs = [compile_node(ch, is_bytes) for ch in nd.children()]
+            if len(brs) == 1:
+                return brs[0]
+            fns = tuple(b[0] for b in brs)
+            min_sz = min(b[3] for b in brs)
+            return (lambda _fs=fns, _ch=random.choice: _ch(_fs)()), False, None, max(1, min_sz)
+        if nt_t == NodeType.REPETITION:
+            lo = nd.min
+            hi = nd.max
+            if is_bytes and nd.node.node_type == NodeType.NON_TERMINAL and nd.node.symbol == byte_nt and byte_cost is not None:
+                sz = max(1, byte_cost * max(1, lo))
+                if lo == hi:
+                    return (lambda _n=lo, _rb=random.randbytes: _rb(_n)), False, None, sz
+                return (lambda _lo=lo, _hi=hi, _ri=random.randint, _rb=random.randbytes: _rb(_ri(_lo, _hi))), False, None, sz
+            sub_fn, _, _, sub_sz = compile_node(nd.node, is_bytes)
+            sz = max(1, sub_sz * max(1, lo))
+            if lo == hi:
+                return (lambda _n=lo, _fn=sub_fn, _j=joiner: _j(_fn() for _ in range(_n))), False, None, sz
+            return (lambda _lo=lo, _hi=hi, _fn=sub_fn, _ri=random.randint, _j=joiner: _j(_fn() for _ in range(_ri(_lo, _hi)))), False, None, sz
+        return (lambda _e=empty: _e), True, empty, 1
+
+    def compile_nt(nt: NonTerminal) -> tuple[Callable[[], Any], bool, Any, int]:
+        if nt in compiled:
+            return compiled[nt]
+        is_bytes = TreeValueType.BYTES in vtypes[nt]
+        fn, ic, cv, sz = compile_node(grammar.rules[nt], is_bytes)
+        res = (fn, ic, cv, sz + 1)
+        compiled[nt] = res
+        return res
+
+    # Only install maximal boundary rules (called by a blocked parent, or <start>)
+    start_nt = NonTerminal("<start>")
+    boundary: list[NonTerminal] = []
+    for nt in eligible:
+        if nt == start_nt or any(p in blocked for p in parents_of.get(nt, ())):
+            boundary.append(nt)
+
+    samplers: dict[NonTerminal, Callable[[], Optional[DerivationTree]]] = {}
+    for nt in boundary:
+        fn, ic, cv, sz = compile_nt(nt)
+        # Only worthwhile if it collapses at least 2 nodes or is a constant/byte-run
+        if sz < 3 and not ic:
+            continue
+        if ic:
+            def _const_tree(_nt: NonTerminal = nt, _val: Any = cv, _sz: int = sz) -> DerivationTree:
+                leaf = DerivationTree(Terminal(_val))
+                leaf._logical_size = _sz
+                return DerivationTree(_nt, [leaf])
+            samplers[nt] = _const_tree
+        else:
+            def _dyn_tree(_nt: NonTerminal = nt, _fn: Callable[[], Any] = fn, _sz: int = sz) -> DerivationTree:
+                leaf = DerivationTree(Terminal(_fn()))
+                leaf._logical_size = _sz
+                return DerivationTree(_nt, [leaf])
+            samplers[nt] = _dyn_tree
+
+    return samplers
+
+
+def topological_sort_constraints(constraints: list[Constraint]) -> list[Constraint]:
+    """
+    Order hard constraints so constraints that repair symbol X run before
+    constraints that read X on the RHS to repair Y (OAG dependency order).
+    """
+    n = len(constraints)
+    if n <= 1:
+        return constraints
+
+    # Extract (writes, reads) for equality ComparisonConstraints
+    writes: list[set[NonTerminal]] = []
+    reads: list[set[NonTerminal]] = []
+    for c in constraints:
+        if isinstance(c, ComparisonConstraint) and c._operator == Comparison.EQUAL:
+            l_aps = set(
+                ap
+                for s in c.searches.values()
+                if isinstance(s, AnnotatedSearch) and s.annotation == "l"
+                for ap in s.get_access_points(include_base=True)
+            )
+            r_aps = set(
+                ap
+                for s in c.searches.values()
+                if isinstance(s, AnnotatedSearch) and s.annotation == "r"
+                for ap in s.get_access_points(include_base=True)
+            )
+            if len(l_aps) == 1 and r_aps and not (l_aps & r_aps):
+                writes.append(l_aps)
+                reads.append(r_aps)
+                continue
+        writes.append(set())
+        reads.append(set())
+
+    writers_of: dict[NonTerminal, list[int]] = {}
+    for idx, ws in enumerate(writes):
+        for sym in ws:
+            writers_of.setdefault(sym, []).append(idx)
+
+    adj: list[list[int]] = [[] for _ in range(n)]
+    indeg = [0] * n
+    for idx, rs in enumerate(reads):
+        for sym in rs:
+            for w_idx in writers_of.get(sym, ()):
+                if w_idx != idx:
+                    adj[w_idx].append(idx)
+                    indeg[idx] += 1
+
+    ready = deque(i for i in range(n) if indeg[i] == 0)
+    order: list[int] = []
+    while ready:
+        u = ready.popleft()
+        order.append(u)
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                ready.append(v)
+
+    if len(order) < n:
+        seen = set(order)
+        order.extend(i for i in range(n) if i not in seen)
+    return [constraints[i] for i in order]
